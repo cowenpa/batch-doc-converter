@@ -63,25 +63,103 @@ def convert_with_pandoc(input_path, output_path):
         return False, str(e)[:200]
 
 
+def _is_footer(text, footer_patterns=None):
+    """Check if text is a common footer/watermark."""
+    lower = text.lower().strip()
+    defaults = ['educational presentation', 'all rights reserved', 'confidential']
+    patterns = defaults + (footer_patterns or [])
+    return any(p in lower for p in patterns)
+
+
+def _is_stat_value(text):
+    """Detect standalone stat values like '94%', '$23.9B', '30-200%'."""
+    return bool(re.match(r'^[\$€£]?\d[\d,.\-]+[%BMKx]?$', text.strip()))
+
+
 def convert_pdf(input_path, output_path):
-    """Convert PDF using pymupdf."""
+    """Convert PDF using pymupdf with smart markdown inference.
+
+    Detects headings by font size/weight, joins continuation lines,
+    formats stats as bold, and strips footer watermarks.
+    """
     try:
         import fitz  # pymupdf
         doc = fitz.open(str(input_path))
-        lines = []
+        pages_md = []
+
         for page_num, page in enumerate(doc, 1):
-            text = page.get_text()
-            if text.strip():
-                lines.append(f"<!-- Page {page_num} -->\n\n{text.strip()}")
+            blocks = page.get_text('dict', flags=fitz.TEXT_PRESERVE_WHITESPACE)['blocks']
+            page_parts = []
+            current_paragraph = []
+            last_size = 0
+            last_bold = False
+
+            for block in blocks:
+                if block['type'] != 0:  # skip images
+                    continue
+                for line in block['lines']:
+                    spans = line['spans']
+                    if not spans:
+                        continue
+
+                    text = ''.join(s['text'] for s in spans).strip()
+                    if not text or _is_footer(text):
+                        continue
+
+                    avg_size = sum(s['size'] for s in spans) / len(spans)
+                    is_bold = any(
+                        'bold' in s['font'].lower() or 'black' in s['font'].lower()
+                        for s in spans
+                    )
+
+                    if _is_stat_value(text):
+                        if current_paragraph:
+                            page_parts.append(' '.join(current_paragraph))
+                            current_paragraph = []
+                        page_parts.append(f'**{text}**')
+                    elif avg_size >= 22:
+                        if current_paragraph:
+                            page_parts.append(' '.join(current_paragraph))
+                            current_paragraph = []
+                        page_parts.append(f'# {text}')
+                    elif avg_size >= 16 and is_bold:
+                        if current_paragraph:
+                            page_parts.append(' '.join(current_paragraph))
+                            current_paragraph = []
+                        page_parts.append(f'## {text}')
+                    elif avg_size >= 12 and is_bold and len(text) < 60:
+                        if current_paragraph:
+                            page_parts.append(' '.join(current_paragraph))
+                            current_paragraph = []
+                        page_parts.append(f'### {text}')
+                    else:
+                        # Join continuation lines (same font size, not after bold)
+                        if current_paragraph and abs(avg_size - last_size) < 1 and not last_bold:
+                            current_paragraph.append(text)
+                        else:
+                            if current_paragraph:
+                                page_parts.append(' '.join(current_paragraph))
+                            current_paragraph = [text]
+
+                    last_size = avg_size
+                    last_bold = is_bold
+
+            if current_paragraph:
+                page_parts.append(' '.join(current_paragraph))
+
+            if page_parts:
+                content = '\n\n'.join(page_parts)
+                pages_md.append(f'<!-- Page {page_num} -->\n\n{content}')
+
         doc.close()
-        
-        if not lines:
+
+        if not pages_md:
             return False, "no text extracted"
-        
-        md_content = '\n\n---\n\n'.join(lines) + '\n'
+
+        md_content = '\n\n---\n\n'.join(pages_md) + '\n'
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(md_content, encoding='utf-8')
-        return True, f"{len(md_content)} chars, {len(lines)} pages"
+        return True, f"{len(md_content)} chars, {len(pages_md)} pages"
     except Exception as e:
         return False, str(e)[:200]
 
@@ -131,11 +209,11 @@ def compute_output_path(input_file, input_dir, output_dir):
     return Path(output_dir) / os.path.join(*clean_parts)
 
 
-def convert_file(input_file, output_path):
+def convert_file(input_file, output_path, force=False):
     """Route to appropriate converter."""
     ext = os.path.splitext(input_file)[1].lower()
-    
-    if output_path.exists() and output_path.stat().st_size > 50:
+
+    if not force and output_path.exists() and output_path.stat().st_size > 50:
         return 'skip', 'already exists'
     
     if ext in PANDOC_EXTENSIONS:
@@ -156,14 +234,22 @@ def main():
     input_dir = sys.argv[1]
     output_dir = sys.argv[2]
     dry_run = '--dry-run' in sys.argv
-    
+    force = '--force' in sys.argv
+    only_pdf = '--only-pdf' in sys.argv
+
     print(f"Input:  {input_dir}")
     print(f"Output: {output_dir}")
-    print(f"Mode:   {'DRY RUN' if dry_run else 'CONVERT'}")
+    flags = []
+    if dry_run: flags.append('DRY RUN')
+    if force: flags.append('FORCE')
+    if only_pdf: flags.append('PDF ONLY')
+    print(f"Mode:   {', '.join(flags) if flags else 'CONVERT'}")
     print()
     
     print("Discovering files...")
     files = discover_files(input_dir)
+    if only_pdf:
+        files = [f for f in files if os.path.splitext(f)[1].lower() in PDF_EXTENSIONS]
     print(f"Found {len(files)} convertible files")
     
     # Count by type
@@ -194,7 +280,7 @@ def main():
         
         print(f"[{i}/{len(files)}] {basename[:60]}...", end=' ', flush=True)
         
-        status, detail = convert_file(input_file, output_path)
+        status, detail = convert_file(input_file, output_path, force=force)
         
         if status == 'skip':
             print(f"SKIP ({detail})")
